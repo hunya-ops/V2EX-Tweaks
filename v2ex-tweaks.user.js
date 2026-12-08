@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         v2ex-tweaks
 // @namespace    https://github.com/hunya-ops/V2EX-Tweaks
-// @version      0.4.0
-// @description  V2EX 体验增强脚本集合（每日自动签到、粘贴图片自动上传、屏蔽 PRO 推广广告、Gmail 界面模式）
+// @version      0.5.0
+// @description  V2EX 体验增强脚本集合（每日自动签到、粘贴图片自动上传、屏蔽 PRO 推广广告、Gmail 界面模式、帖子页快捷屏蔽用户）
 // @author       hunya-ops
 // @license      MIT
 // @homepageURL  https://github.com/hunya-ops/V2EX-Tweaks
@@ -130,9 +130,18 @@
      * @param {string} message
      * @param {'info'|'success'|'error'} type
      * @param {number} durationMs
+     * @param {{ action?: { label: string, onClick: () => void } }} options
      */
-    function showToast(message, type = 'info', durationMs = 4000) {
-        const isDark = isDarkTheme();
+    function showToast(message, type = 'info', durationMs = 4000, options = {}) {
+        const siteTheme = document.documentElement?.dataset?.siteTheme;
+        const isDark =
+            document.documentElement?.classList.contains('v2t-gmail-dark') ||
+            document.getElementById('Wrapper')?.classList.contains('Night') ||
+            (siteTheme === 'dark'
+                ? true
+                : siteTheme === 'light'
+                  ? false
+                  : isDarkTheme());
 
         const accentColors = {
             info: '#3b82f6',
@@ -157,8 +166,11 @@
             document.body.appendChild(container);
         }
 
+        const actionLabel = options?.action?.label;
+        const actionHandler = options?.action?.onClick;
+        const hasAction = Boolean(actionLabel && typeof actionHandler === 'function');
+
         const toast = document.createElement('div');
-        toast.textContent = message;
         Object.assign(toast.style, {
             padding: '10px 14px',
             borderRadius: '6px',
@@ -173,15 +185,64 @@
             transition: 'opacity 0.2s ease, transform 0.2s ease',
             pointerEvents: 'auto',
             cursor: 'pointer',
-            maxWidth: '320px',
+            maxWidth: hasAction ? '380px' : '320px',
             wordBreak: 'break-word',
+            ...(hasAction
+                ? {
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                  }
+                : {}),
         });
 
+        let dismissed = false;
+        let timerId = null;
         const dismiss = () => {
+            if (dismissed) return;
+            dismissed = true;
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
             toast.style.opacity = '0';
             toast.style.transform = 'translateY(-6px)';
             setTimeout(() => toast.remove(), 220);
         };
+
+        if (hasAction) {
+            const textSpan = document.createElement('span');
+            textSpan.textContent = message;
+
+            const actionBtn = document.createElement('button');
+            actionBtn.type = 'button';
+            actionBtn.className = 'v2t-toast-action';
+            actionBtn.textContent = actionLabel;
+            Object.assign(actionBtn.style, {
+                appearance: 'none',
+                background: 'transparent',
+                border: 'none',
+                padding: '2px 4px',
+                margin: '0',
+                fontSize: '13px',
+                fontWeight: '600',
+                color: isDark ? '#60a5fa' : '#2563eb',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                flexShrink: '0',
+            });
+            actionBtn.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                dismiss();
+                actionHandler();
+            });
+
+            toast.append(textSpan, actionBtn);
+        } else {
+            toast.textContent = message;
+        }
 
         toast.addEventListener('click', dismiss);
         container.appendChild(toast);
@@ -192,7 +253,7 @@
         });
 
         if (durationMs > 0) {
-            setTimeout(dismiss, durationMs);
+            timerId = setTimeout(dismiss, durationMs);
         }
     }
 
@@ -4273,6 +4334,829 @@ html.${this.ACTIVE_CLASS} #Main button.super.normal.button:not([type="button"]):
     };
 
     registerFeature(gmailModeFeature);
+
+    /* =========================================================================
+     * 功能 5：帖子页快捷屏蔽用户 (quickBlockUser)
+     * 在帖子详情页的发帖人与回帖人用户名旁添加「屏蔽」按钮，支持一键屏蔽与撤销
+     * ========================================================================= */
+
+    const quickBlockUserFeature = {
+        id: 'quickBlockUser',
+        name: '帖子页快捷屏蔽用户',
+        defaultEnabled: true,
+
+        STYLE_ID: 'v2t-quick-block-style',
+        HIDDEN_ATTR: 'data-v2t-blocked-hidden',
+        REPLY_SELECTOR:
+            '.cell[id^="r_"], .cell[data-reply-id], .reply-group-item[id^="r_"], .reply-group-item[data-reply-id]',
+
+        currentUserLower: '',
+        topicAuthorLower: '',
+        pendingUsers: new Set(),
+        blockedUsers: new Set(),
+        unblockPaths: new Map(),
+        movedGroups: new WeakMap(),
+        observer: null,
+        enhanceScheduled: false,
+
+        injectStyle() {
+            if (document.getElementById(this.STYLE_ID)) return;
+
+            const style = document.createElement('style');
+            style.id = this.STYLE_ID;
+            style.textContent = `
+[${this.HIDDEN_ATTR}="true"] {
+    display: none !important;
+}
+.reply-group > .reply-group-item.v2t-block-group-first {
+    border-top: 0 !important;
+}
+.v2t-block-btn {
+    appearance: none;
+    background: transparent;
+    border: none;
+    padding: 1px 5px;
+    margin: 0;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.25;
+    color: #999;
+    cursor: pointer;
+    vertical-align: middle;
+    white-space: nowrap;
+    transition: color 0.15s ease, background-color 0.15s ease;
+}
+.v2t-block-btn-topic {
+    margin-left: 4px;
+}
+.flex-one-row.gap10 > .v2t-block-btn-reply {
+    margin-left: -6px;
+}
+:not(.flex-one-row) > .v2t-block-btn-reply {
+    margin-left: 4px;
+    margin-right: 4px;
+}
+.v2t-block-btn:hover:not(:disabled) {
+    color: #dc2626;
+    background-color: rgba(220, 38, 38, 0.08);
+}
+.v2t-block-btn:focus-visible {
+    outline: 2px solid rgba(220, 38, 38, 0.35);
+    outline-offset: 1px;
+}
+.v2t-block-btn.is-loading {
+    opacity: 0.65;
+    cursor: wait;
+}
+.v2t-block-btn.is-blocked {
+    color: #b91c1c;
+    background-color: rgba(220, 38, 38, 0.1);
+    padding: 1px 6px;
+    font-weight: 500;
+    cursor: pointer;
+}
+.v2t-block-btn.is-blocked:hover:not(:disabled) {
+    color: #991b1b;
+    background-color: rgba(220, 38, 38, 0.16);
+}
+#Wrapper.Night .v2t-block-btn,
+html.Night .v2t-block-btn,
+body.Night .v2t-block-btn,
+html[data-site-theme="dark"] .v2t-block-btn,
+html.v2t-gmail-dark .v2t-block-btn {
+    color: #8b949e;
+}
+#Wrapper.Night .v2t-block-btn:hover:not(:disabled),
+html.Night .v2t-block-btn:hover:not(:disabled),
+body.Night .v2t-block-btn:hover:not(:disabled),
+html[data-site-theme="dark"] .v2t-block-btn:hover:not(:disabled),
+html.v2t-gmail-dark .v2t-block-btn:hover:not(:disabled) {
+    color: #f87171;
+    background-color: rgba(248, 113, 113, 0.14);
+}
+#Wrapper.Night .v2t-block-btn.is-blocked,
+html.Night .v2t-block-btn.is-blocked,
+body.Night .v2t-block-btn.is-blocked,
+html[data-site-theme="dark"] .v2t-block-btn.is-blocked,
+html.v2t-gmail-dark .v2t-block-btn.is-blocked {
+    color: #fca5a5;
+    background-color: rgba(248, 113, 113, 0.16);
+}
+#Wrapper.Night .v2t-block-btn.is-blocked:hover:not(:disabled),
+html.Night .v2t-block-btn.is-blocked:hover:not(:disabled),
+body.Night .v2t-block-btn.is-blocked:hover:not(:disabled),
+html[data-site-theme="dark"] .v2t-block-btn.is-blocked:hover:not(:disabled),
+html.v2t-gmail-dark .v2t-block-btn.is-blocked:hover:not(:disabled) {
+    color: #fecaca;
+    background-color: rgba(248, 113, 113, 0.24);
+}
+html.v2t-gmail-active:not(.v2t-gmail-dark) .v2t-block-btn {
+    color: var(--v2t-gm-text-muted, #5f6368);
+}
+html.v2t-gmail-active:not(.v2t-gmail-dark) .v2t-block-btn:hover:not(:disabled) {
+    color: var(--v2t-gm-danger, #c5221f);
+    background-color: var(--v2t-gm-danger-hover-bg, rgba(197, 34, 31, 0.08));
+}
+html.v2t-gmail-active:not(.v2t-gmail-dark) .v2t-block-btn.is-blocked {
+    color: var(--v2t-gm-danger, #c5221f);
+    background-color: rgba(197, 34, 31, 0.1);
+}
+html.v2t-gmail-active:not(.v2t-gmail-dark) .v2t-block-btn.is-blocked:hover:not(:disabled) {
+    color: var(--v2t-gm-danger, #c5221f);
+    background-color: rgba(197, 34, 31, 0.16);
+}
+            `.trim();
+
+            (document.head || document.documentElement)?.appendChild(style);
+        },
+
+        extractUsernameFromHref(href) {
+            if (!href) return '';
+            const match = String(href).match(/^\/member\/([^/?#]+)/);
+            if (!match) return '';
+            let username = match[1];
+            try {
+                username = decodeURIComponent(username);
+            } catch {
+                // 保留原始片段，由下方字符集校验兜底
+            }
+            username = username.trim();
+            return /^[A-Za-z0-9_-]+$/.test(username) ? username : '';
+        },
+
+        /**
+         * 仅返回归属于 replyEl 自身的子节点，避免穿透到嵌套的 .reply-group-item
+         */
+        findOwnElement(replyEl, selector) {
+            const nodes = replyEl.querySelectorAll(selector);
+            for (const node of nodes) {
+                if (node.closest('[id^="r_"], [data-reply-id]') === replyEl) {
+                    return node;
+                }
+            }
+            return null;
+        },
+
+        findReplyAuthorLink(replyEl) {
+            const strongLink = this.findOwnElement(replyEl, 'strong a[href^="/member/"]');
+            if (strongLink && !strongLink.closest('.reply_content')) {
+                return strongLink;
+            }
+            const links = replyEl.querySelectorAll('a[href^="/member/"]');
+            for (const link of links) {
+                if (
+                    link.closest('[id^="r_"], [data-reply-id]') === replyEl &&
+                    !link.closest('.reply_content')
+                ) {
+                    return link;
+                }
+            }
+            return null;
+        },
+
+        extractReplyAuthor(replyEl) {
+            const authorLink = this.findReplyAuthorLink(replyEl);
+            return this.extractUsernameFromHref(authorLink?.getAttribute('href'));
+        },
+
+        setButtonState(btn, state) {
+            if (!btn) return;
+            const username = btn.dataset.v2tBlockUser || '';
+            const role = btn.dataset.v2tBlockRole || 'reply';
+            btn.classList.remove('is-loading', 'is-blocked');
+
+            if (state === 'blocked') {
+                btn.textContent = '已屏蔽';
+                btn.disabled = false;
+                btn.classList.add('is-blocked');
+                btn.title =
+                    role === 'topic'
+                        ? `已屏蔽发帖人 @${username}，点击撤销`
+                        : `已屏蔽 @${username}，点击撤销`;
+            } else if (state === 'unblocking') {
+                btn.textContent = '撤销中...';
+                btn.disabled = true;
+                btn.classList.add('is-loading');
+                btn.title = `正在撤销屏蔽 @${username}`;
+            } else if (state === 'loading') {
+                btn.textContent = '屏蔽中...';
+                btn.disabled = true;
+                btn.classList.add('is-loading');
+                btn.title = `正在屏蔽 @${username}`;
+            } else {
+                btn.textContent = '屏蔽';
+                btn.disabled = false;
+                btn.title =
+                    role === 'topic' ? `屏蔽发帖人 @${username}` : `屏蔽 @${username}`;
+            }
+        },
+
+        syncUserButtons(userKey, state) {
+            const buttons = document.querySelectorAll('#Main .v2t-block-btn');
+            for (const btn of buttons) {
+                if (btn.dataset.v2tBlockUserLower === userKey) {
+                    this.setButtonState(btn, state);
+                }
+            }
+        },
+
+        createBlockButton(username, role) {
+            const userKey = username.toLowerCase();
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `v2t-block-btn v2t-block-btn-${role}`;
+            btn.dataset.v2tBlockUser = username;
+            btn.dataset.v2tBlockUserLower = userKey;
+            btn.dataset.v2tBlockRole = role;
+
+            const isPending = this.pendingUsers.has(userKey);
+            const isBlocked = this.blockedUsers.has(userKey);
+            const initialState = isPending
+                ? isBlocked
+                    ? 'unblocking'
+                    : 'loading'
+                : isBlocked
+                  ? 'blocked'
+                  : 'idle';
+            this.setButtonState(btn, initialState);
+
+            btn.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (this.blockedUsers.has(userKey)) {
+                    this.unblockUser(username);
+                } else {
+                    this.blockUser(username);
+                }
+            });
+
+            return btn;
+        },
+
+        enhanceTopicAuthor(mainEl) {
+            const topicBox =
+                mainEl.querySelector('.header h1')?.closest('.box') ||
+                mainEl.querySelector('.box > .header')?.closest('.box');
+            if (!topicBox) return;
+
+            const header =
+                Array.from(topicBox.children || []).find((child) =>
+                    child.classList?.contains('header')
+                ) || topicBox.querySelector('.header');
+            if (!header) return;
+
+            const metaEl = header.querySelector('small.gray, .gray');
+            const metaAuthorLink = metaEl?.querySelector('a[href^="/member/"]');
+            const authorLink =
+                metaAuthorLink || header.querySelector('.fr a[href^="/member/"]');
+            const author = this.extractUsernameFromHref(authorLink?.getAttribute('href'));
+            if (!author) return;
+
+            const userKey = author.toLowerCase();
+            this.topicAuthorLower = userKey;
+
+            if (userKey === this.currentUserLower) return;
+            if (header.querySelector('.v2t-block-btn-topic')) return;
+
+            const btn = this.createBlockButton(author, 'topic');
+            if (metaAuthorLink) {
+                const anchor = metaAuthorLink.closest('strong') || metaAuthorLink;
+                anchor.insertAdjacentElement('afterend', btn);
+            } else {
+                (metaEl || header).appendChild(btn);
+            }
+        },
+
+        enhanceReplies(mainEl) {
+            const replyNodes = mainEl.querySelectorAll(this.REPLY_SELECTOR);
+            let newlyHidden = false;
+
+            for (const replyEl of replyNodes) {
+                const authorLink = this.findReplyAuthorLink(replyEl);
+                const username = this.extractUsernameFromHref(authorLink?.getAttribute('href'));
+                if (!username) continue;
+
+                const userKey = username.toLowerCase();
+                replyEl.dataset.v2tReplyAuthor = userKey;
+
+                if (userKey === this.currentUserLower) continue;
+
+                if (this.blockedUsers.has(userKey)) {
+                    if (this.hideReplyElement(replyEl)) {
+                        newlyHidden = true;
+                    }
+                    continue;
+                }
+
+                if (this.findOwnElement(replyEl, '.v2t-block-btn-reply')) continue;
+
+                const btn = this.createBlockButton(username, 'reply');
+                const anchor = authorLink.closest('strong') || authorLink;
+                anchor.insertAdjacentElement('afterend', btn);
+            }
+
+            if (newlyHidden) {
+                this.cleanupReplyGroups(mainEl);
+                this.refreshReplyLines();
+            }
+        },
+
+        enhancePage() {
+            const mainEl = document.getElementById('Main');
+            if (!mainEl) return;
+            this.enhanceTopicAuthor(mainEl);
+            this.enhanceReplies(mainEl);
+        },
+
+        observeDom() {
+            if (this.observer || typeof MutationObserver !== 'function') return;
+            const mainEl = document.getElementById('Main');
+            if (!mainEl) return;
+
+            this.observer = new MutationObserver((mutations) => {
+                let hasRelevantAddition = false;
+                for (const mutation of mutations) {
+                    for (const added of mutation.addedNodes) {
+                        if (added.nodeType !== 1) continue;
+                        if (
+                            added.matches?.('.v2t-block-btn') ||
+                            added.closest?.('.v2t-block-btn')
+                        ) {
+                            continue;
+                        }
+                        hasRelevantAddition = true;
+                        break;
+                    }
+                    if (hasRelevantAddition) break;
+                }
+
+                if (!hasRelevantAddition || this.enhanceScheduled) return;
+                this.enhanceScheduled = true;
+                const schedule =
+                    typeof requestAnimationFrame === 'function'
+                        ? requestAnimationFrame
+                        : (cb) => setTimeout(cb, 0);
+                schedule(() => {
+                    this.enhanceScheduled = false;
+                    this.enhancePage();
+                });
+            });
+
+            this.observer.observe(mainEl, { childList: true, subtree: true });
+        },
+
+        /**
+         * 仅从用户主页操作控件（onclick / .fr 操作按钮）提取原生屏蔽状态，避免被用户签名或简介文本伪造干扰
+         * @returns {{ status: 'can_block', blockPath: string } | { status: 'already_blocked', unblockPath: string } | { status: 'unavailable' }}
+         */
+        parseMemberBlockState(html) {
+            const source = String(html || '');
+            const blockRe = /\/block\/\d+(?:\?[^'"\s)]+)?/;
+            const unblockRe = /\/unblock\/\d+(?:\?[^'"\s)]+)?/;
+            const strictBlockRe = /^\/block\/\d+(?:\?[^'"\s)]+)?$/;
+            const strictUnblockRe = /^\/unblock\/\d+(?:\?[^'"\s)]+)?$/;
+
+            let blockPath = '';
+            let unblockPath = '';
+
+            const inspectCandidate = (raw) => {
+                if (!raw) return;
+                const text = String(raw).replace(/&amp;/g, '&');
+                if (!unblockPath) {
+                    const uMatch = text.match(unblockRe);
+                    if (uMatch && strictUnblockRe.test(uMatch[0])) {
+                        unblockPath = uMatch[0];
+                    }
+                }
+                if (!blockPath) {
+                    const bMatch = text.match(blockRe);
+                    if (bMatch && strictBlockRe.test(bMatch[0])) {
+                        blockPath = bMatch[0];
+                    }
+                }
+            };
+
+            if (typeof DOMParser === 'function') {
+                try {
+                    const doc = new DOMParser().parseFromString(source, 'text/html');
+                    const root = doc.querySelector('#Main .box') || doc;
+                    const actionControls = root.querySelectorAll('input[onclick], button[onclick]');
+                    for (const el of actionControls) {
+                        inspectCandidate(el.getAttribute('onclick'));
+                    }
+                    if (!blockPath && !unblockPath) {
+                        const mainBox = doc.querySelector('#Main .box');
+                        if (mainBox) {
+                            const fallbackLinks = mainBox.querySelectorAll(
+                                '.fr a.super.button[href], .fr a.super.button[onclick]'
+                            );
+                            for (const link of fallbackLinks) {
+                                inspectCandidate(link.getAttribute('onclick'));
+                                inspectCandidate(link.getAttribute('href'));
+                            }
+                        }
+                    }
+                } catch {
+                    // 回退到下方正则仅匹配 <input onclick="...">
+                }
+            }
+
+            if (!blockPath && !unblockPath) {
+                const inputOnclickRe = /<input\b[^>]*\bonclick=(["'])([\s\S]*?)\1/gi;
+                let match;
+                while ((match = inputOnclickRe.exec(source)) !== null) {
+                    const decoded = match[2]
+                        .replace(/&amp;/g, '&')
+                        .replace(/&quot;/g, '"')
+                        .replace(/&#39;/g, "'");
+                    inspectCandidate(decoded);
+                }
+            }
+
+            if (unblockPath) {
+                return { status: 'already_blocked', unblockPath };
+            }
+            if (blockPath) {
+                return { status: 'can_block', blockPath };
+            }
+            return { status: 'unavailable' };
+        },
+
+        extractProblemMessage(html) {
+            const source = String(html || '');
+            let rawText = '';
+            if (typeof DOMParser === 'function') {
+                try {
+                    const doc = new DOMParser().parseFromString(source, 'text/html');
+                    rawText = doc.querySelector('.problem')?.textContent || '';
+                } catch {
+                    // ignore parse errors
+                }
+            }
+            if (!rawText) {
+                const match = source.match(
+                    /<div[^>]*class=["'][^"']*\bproblem\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+                );
+                if (match) {
+                    rawText = match[1].replace(/<[^>]+>/g, ' ');
+                }
+            }
+            const cleaned = rawText.replace(/\s+/g, ' ').trim();
+            if (!cleaned) return '';
+            return cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned;
+        },
+
+        hideReplyElement(replyEl) {
+            if (!replyEl || replyEl.getAttribute(this.HIDDEN_ATTR) === 'true') {
+                return false;
+            }
+
+            // 样式 c（.reply-group）：隐藏父回复前先把归属该楼层的回复组移出，同时记录原始位置以便撤销时还原
+            const groups = replyEl.querySelectorAll('.reply-group');
+            const recorded = [];
+            for (const group of groups) {
+                if (group.closest('[id^="r_"], [data-reply-id]') === replyEl) {
+                    recorded.push({
+                        group,
+                        parent: group.parentNode,
+                        nextSibling: group.nextSibling,
+                    });
+                    replyEl.after(group);
+                }
+            }
+            if (recorded.length > 0) {
+                this.movedGroups.set(replyEl, recorded);
+            }
+
+            // 样式 d（折叠子树）：若当前父回复处于折叠态，先展开以免未屏蔽子回复被永久困在隐藏态
+            if (replyEl.classList.contains('reply-tree-folded')) {
+                const toggle = Array.from(replyEl.children || []).find((child) =>
+                    child.classList?.contains('reply-toggle')
+                );
+                toggle?.click();
+            }
+
+            replyEl.setAttribute(this.HIDDEN_ATTR, 'true');
+            return true;
+        },
+
+        cleanupReplyGroups(mainEl) {
+            const groups = mainEl.querySelectorAll('.reply-group');
+            for (const group of groups) {
+                const items = Array.from(group.children || []).filter((child) =>
+                    child.classList?.contains('reply-group-item')
+                );
+                if (items.length === 0) continue;
+
+                let firstVisible = null;
+                for (const item of items) {
+                    item.classList.remove('v2t-block-group-first');
+                    if (!firstVisible && item.getAttribute(this.HIDDEN_ATTR) !== 'true') {
+                        firstVisible = item;
+                    }
+                }
+
+                if (!firstVisible) {
+                    group.setAttribute(this.HIDDEN_ATTR, 'true');
+                } else {
+                    group.removeAttribute(this.HIDDEN_ATTR);
+                    firstVisible.classList.add('v2t-block-group-first');
+                }
+            }
+        },
+
+        refreshReplyLines() {
+            if (typeof requestAnimationFrame !== 'function') return;
+            requestAnimationFrame(() => {
+                try {
+                    const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+                    const container = document.getElementById('topic-replies');
+                    if (container && typeof pageWin?.drawReplyLines === 'function') {
+                        pageWin.drawReplyLines(container);
+                    }
+                } catch {
+                    // ignore sandbox access errors
+                }
+            });
+        },
+
+        applyBlockedState(username) {
+            const userKey = username.toLowerCase();
+            this.pendingUsers.delete(userKey);
+            this.blockedUsers.add(userKey);
+            this.syncUserButtons(userKey, 'blocked');
+
+            const mainEl = document.getElementById('Main');
+            if (!mainEl) return 0;
+
+            let hiddenCount = 0;
+            const replyNodes = mainEl.querySelectorAll(this.REPLY_SELECTOR);
+            for (const replyEl of replyNodes) {
+                const replyAuthorKey =
+                    replyEl.dataset.v2tReplyAuthor ||
+                    this.extractReplyAuthor(replyEl).toLowerCase();
+                if (replyAuthorKey === userKey && this.hideReplyElement(replyEl)) {
+                    hiddenCount += 1;
+                }
+            }
+
+            this.cleanupReplyGroups(mainEl);
+            this.refreshReplyLines();
+            return hiddenCount;
+        },
+
+        revertBlockedState(username) {
+            const userKey = username.toLowerCase();
+            this.pendingUsers.delete(userKey);
+            this.blockedUsers.delete(userKey);
+            this.unblockPaths.delete(userKey);
+
+            const mainEl = document.getElementById('Main');
+            if (!mainEl) return 0;
+
+            let restoredCount = 0;
+            const replyNodes = mainEl.querySelectorAll(this.REPLY_SELECTOR);
+            for (const replyEl of replyNodes) {
+                const replyAuthorKey =
+                    replyEl.dataset.v2tReplyAuthor ||
+                    this.extractReplyAuthor(replyEl).toLowerCase();
+                if (
+                    replyAuthorKey === userKey &&
+                    replyEl.getAttribute(this.HIDDEN_ATTR) === 'true'
+                ) {
+                    replyEl.removeAttribute(this.HIDDEN_ATTR);
+                    const recorded = this.movedGroups.get(replyEl);
+                    if (recorded) {
+                        for (const { group, parent, nextSibling } of recorded) {
+                            if (!parent) continue;
+                            if (nextSibling && nextSibling.parentNode === parent) {
+                                parent.insertBefore(group, nextSibling);
+                            } else {
+                                parent.appendChild(group);
+                            }
+                        }
+                        this.movedGroups.delete(replyEl);
+                    }
+                    restoredCount += 1;
+                }
+            }
+
+            this.syncUserButtons(userKey, 'idle');
+            this.enhanceReplies(mainEl);
+            this.cleanupReplyGroups(mainEl);
+            this.refreshReplyLines();
+            return restoredCount;
+        },
+
+        async fetchPageHtml(url, { referrer, allow404 = false } = {}) {
+            const init = {
+                method: 'GET',
+                credentials: 'same-origin',
+            };
+            if (referrer) {
+                init.referrer = referrer;
+            }
+            const resp = await fetch(url, init);
+            if (resp.url?.includes('/signin')) {
+                throw new Error('登录状态已失效，请重新登录后重试');
+            }
+            if (allow404 && resp.status === 404) {
+                throw new Error('用户不存在或主页不可访问');
+            }
+            if (!resp.ok) {
+                return { ok: false, status: resp.status, html: '' };
+            }
+            return { ok: true, status: resp.status, html: await resp.text() };
+        },
+
+        async blockUser(username) {
+            if (!username) return;
+            const userKey = username.toLowerCase();
+            if (this.blockedUsers.has(userKey) || this.pendingUsers.has(userKey)) return;
+
+            const isTopicAuthor = this.topicAuthorLower === userKey;
+            this.pendingUsers.add(userKey);
+            this.syncUserButtons(userKey, 'loading');
+
+            const memberUrl = `${location.origin}/member/${encodeURIComponent(username)}`;
+
+            try {
+                const memberRes = await this.fetchPageHtml(memberUrl, { allow404: true });
+                if (!memberRes.ok) {
+                    throw new Error(`请求用户主页失败 (HTTP ${memberRes.status})`);
+                }
+
+                const state = this.parseMemberBlockState(memberRes.html);
+
+                if (state.status === 'already_blocked') {
+                    this.unblockPaths.set(userKey, state.unblockPath);
+                    this.applyBlockedState(username);
+                    showToast(`@${username} 已在黑名单中`, 'info', 8000, {
+                        action: {
+                            label: '撤销',
+                            onClick: () => this.unblockUser(username),
+                        },
+                    });
+                    return;
+                }
+
+                if (state.status !== 'can_block') {
+                    throw new Error('未在用户主页找到屏蔽入口，请前往主页操作');
+                }
+
+                const blockUrl = `${location.origin}${state.blockPath}`;
+                const blockRes = await this.fetchPageHtml(blockUrl, { referrer: memberUrl });
+                if (!blockRes.ok) {
+                    throw new Error(`屏蔽请求失败 (HTTP ${blockRes.status})`);
+                }
+
+                const resultHtml = blockRes.html;
+                let verifyState = this.parseMemberBlockState(resultHtml);
+
+                if (verifyState.status === 'unavailable') {
+                    const verifyRes = await this.fetchPageHtml(memberUrl);
+                    if (verifyRes.ok) {
+                        verifyState = this.parseMemberBlockState(verifyRes.html);
+                    }
+                }
+
+                if (verifyState.status === 'already_blocked') {
+                    this.unblockPaths.set(userKey, verifyState.unblockPath);
+                    const hiddenCount = this.applyBlockedState(username);
+                    let msg;
+                    if (isTopicAuthor && hiddenCount > 0) {
+                        msg = `已屏蔽发帖人 @${username}，已隐藏其在本页的 ${hiddenCount} 条回复`;
+                    } else if (isTopicAuthor) {
+                        msg = `已屏蔽发帖人 @${username}`;
+                    } else if (hiddenCount > 0) {
+                        msg = `已屏蔽 @${username}，已隐藏其在本页的 ${hiddenCount} 条回复`;
+                    } else {
+                        msg = `已屏蔽 @${username}`;
+                    }
+                    showToast(msg, 'success', 8000, {
+                        action: {
+                            label: '撤销',
+                            onClick: () => this.unblockUser(username),
+                        },
+                    });
+                } else {
+                    const problem = this.extractProblemMessage(resultHtml);
+                    throw new Error(problem || '屏蔽未生效，请前往用户主页检查');
+                }
+            } catch (err) {
+                log.error('屏蔽用户失败:', username, err);
+                if (!this.blockedUsers.has(userKey)) {
+                    this.syncUserButtons(userKey, 'idle');
+                }
+                showToast(`屏蔽 @${username} 失败：${err.message}`, 'error', 5000);
+            } finally {
+                this.pendingUsers.delete(userKey);
+            }
+        },
+
+        async unblockUser(username) {
+            if (!username) return;
+            const userKey = username.toLowerCase();
+            if (this.pendingUsers.has(userKey) || !this.blockedUsers.has(userKey)) return;
+
+            this.pendingUsers.add(userKey);
+            this.syncUserButtons(userKey, 'unblocking');
+
+            const memberUrl = `${location.origin}/member/${encodeURIComponent(username)}`;
+
+            try {
+                let unblockPath = this.unblockPaths.get(userKey) || '';
+                if (!unblockPath) {
+                    const memberRes = await this.fetchPageHtml(memberUrl, { allow404: true });
+                    if (!memberRes.ok) {
+                        throw new Error(`请求用户主页失败 (HTTP ${memberRes.status})`);
+                    }
+                    const state = this.parseMemberBlockState(memberRes.html);
+                    if (state.status === 'can_block') {
+                        this.revertBlockedState(username);
+                        showToast(`已撤销屏蔽 @${username}`, 'info');
+                        return;
+                    }
+                    if (state.status !== 'already_blocked') {
+                        throw new Error('未在用户主页找到取消屏蔽入口，请前往主页操作');
+                    }
+                    unblockPath = state.unblockPath;
+                }
+
+                const unblockRes = await this.fetchPageHtml(`${location.origin}${unblockPath}`, {
+                    referrer: memberUrl,
+                });
+                if (!unblockRes.ok) {
+                    throw new Error(`撤销屏蔽请求失败 (HTTP ${unblockRes.status})`);
+                }
+
+                let resultHtml = unblockRes.html;
+                let verifyState = this.parseMemberBlockState(resultHtml);
+
+                // 若缓存的 unblock token 已过期，使用响应中的最新路径重试一次
+                if (
+                    verifyState.status === 'already_blocked' &&
+                    verifyState.unblockPath &&
+                    verifyState.unblockPath !== unblockPath
+                ) {
+                    this.unblockPaths.set(userKey, verifyState.unblockPath);
+                    const retryRes = await this.fetchPageHtml(
+                        `${location.origin}${verifyState.unblockPath}`,
+                        { referrer: memberUrl }
+                    );
+                    if (!retryRes.ok) {
+                        throw new Error(`撤销屏蔽请求失败 (HTTP ${retryRes.status})`);
+                    }
+                    resultHtml = retryRes.html;
+                    verifyState = this.parseMemberBlockState(resultHtml);
+                }
+
+                if (verifyState.status === 'unavailable') {
+                    const verifyRes = await this.fetchPageHtml(memberUrl);
+                    if (verifyRes.ok) {
+                        verifyState = this.parseMemberBlockState(verifyRes.html);
+                    }
+                }
+
+                if (verifyState.status === 'can_block') {
+                    const restoredCount = this.revertBlockedState(username);
+                    const msg =
+                        restoredCount > 0
+                            ? `已撤销屏蔽 @${username}，已恢复 ${restoredCount} 条回复`
+                            : `已撤销屏蔽 @${username}`;
+                    showToast(msg, 'success');
+                } else {
+                    if (verifyState.status === 'already_blocked' && verifyState.unblockPath) {
+                        this.unblockPaths.set(userKey, verifyState.unblockPath);
+                    }
+                    const problem = this.extractProblemMessage(resultHtml);
+                    throw new Error(problem || '撤销屏蔽未生效，请前往用户主页检查');
+                }
+            } catch (err) {
+                log.error('撤销屏蔽失败:', username, err);
+                if (this.blockedUsers.has(userKey)) {
+                    this.syncUserButtons(userKey, 'blocked');
+                }
+                showToast(`撤销屏蔽 @${username} 失败：${err.message}`, 'error', 5000);
+            } finally {
+                this.pendingUsers.delete(userKey);
+            }
+        },
+
+        init() {
+            if (!/^\/t\/\d+\/?$/.test(location.pathname)) return;
+            const currentUser = getCurrentUser();
+            if (!currentUser) return;
+
+            this.currentUserLower = currentUser.toLowerCase();
+            this.injectStyle();
+            this.enhancePage();
+            this.observeDom();
+        },
+    };
+
+    registerFeature(quickBlockUserFeature);
 
     /* =========================================================================
      * 启动脚本 (Bootstrap)
